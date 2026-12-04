@@ -94,7 +94,7 @@ ISLANDS = {
 
 def classify(text: str) -> str:
   t = (text or "").lower()
-  m = re.match(r"\s*\[([a-z0-9][a-z0-9-]*)\]", t)
+  m = re.match(r"\s*(?:approach:\s*)?\[([a-z0-9][a-z0-9-]*)\]", t)
   if m and m.group(1) in ISLANDS:
     return m.group(1)
   kw = {
@@ -214,13 +214,32 @@ def _max_idea_sim(idea: str, ideas: list[str]) -> float:
   return best
 
 
+def _error_memo(history: list[str]) -> str:
+  # Cross-step implementation-bug memo: the history repeated the identical
+  # `IndexError: index 3 ... size 3` (object_data has ONLY columns x,y,z) in
+  # two different steps because errors were only seen within one step.
+  sigs: dict[str, int] = {}
+  for line in history:
+    m = re.search(
+        r"DROP \(((?:Index|Runtime|Type|Value|Attribute)Error:[^)]{0,80})", line
+    )
+    if m:
+      s = m.group(1)[:60]
+      sigs[s] = sigs.get(s, 0) + 1
+  rep = [s for s, c in sigs.items() if c >= 2]
+  return max(rep, key=lambda s: sigs[s]) if rep else ""
+
+
 # Two-stage phase / amplitude / sampling diagnostic, run only when the dry-run
 # accuracy assertion fails. Attributing the fault (phase vs r^-1 amplitude
 # scaling vs aliasing vs sign convention) sharpens the coder/planner feedback.
 # Emits tokens PHASE-SIGN and FATAL total for report tracking.
 DIAG_SRC = '''
 import torch, prepare as P, _cand
-pts = P.OBJECT_DATA[:128]
+if torch.cuda.is_available():
+    torch.cuda.empty_cache()
+pts = P.OBJECT_DATA[:8]  # tiny probe: fault attribution is O(N*H*W); keep
+                        # it alive even when the LLM server holds VRAM
 W, H, pw, wl = P.WIDTH, P.HEIGHT, P.PITCH, P.WAVELENGTH
 ref = P._exact_field(pts, W, H, pw, wl)
 c = _cand.function(pts, W, H, pw, wl)
@@ -234,23 +253,23 @@ amp_only = sim(rc(torch.polar(ac, pr)), rc(ref))   # CAND amp + ref phase
 flip     = sim(rc(torch.polar(ac, -pc)), rc(ref))  # CAND phase sign-negated
 sc, sr = float(torch.abs(torch.sum(c))), float(torch.abs(torch.sum(ref)))
 ratio = sc / (sr + 1e-9)
- faults = []
- if flip > full + 0.15 and flip >= 0.85:
-     faults.append("PHASE-SIGN flip: use exp(+ikr) convention, not exp(-ikr)"
-                   " (kernel was conjugated)")
- if ph_only >= 0.85 and ph_only > amp_only + 0.1:
-     faults.append("SCALING: amplitude / r^-1 wrong (phase OK) - restore 1/z_i"
-                   " weights exp(ikz_b)/z_b")
- if amp_only >= 0.85 and amp_only > ph_only + 0.1:
-     faults.append("PHASE wrong (amplitude / r^-1 OK) - per-point pre-phase"
-                   " exp(-ik(x_i^2+y_i^2)/2z_i) and bin cross-terms are"
-                   " missing or mis-signed")
- if max(ph_only, amp_only) < 0.85:
-     faults.append("ALIASING: sampling - band-limit transfer/LUT to optical"
-                   " passband or supersample-then-crop")
- if ratio < 0.05 or ratio > 20.0:
-     faults.append("FATAL total field energy ratio=%.3g: check bin weights and"
-                   " fft2/ifft2 normalization + fftshift order" % ratio)
+faults = []
+if flip > full + 0.15 and flip >= 0.85:
+    faults.append("PHASE-SIGN flip: use exp(+ikr) convention, not exp(-ikr)"
+                  " (kernel was conjugated)")
+if ph_only >= 0.85 and ph_only > amp_only + 0.1:
+    faults.append("SCALING: amplitude / r^-1 wrong (phase OK) - restore 1/z_i"
+                  " weights exp(ikz_b)/z_b")
+if amp_only >= 0.85 and amp_only > ph_only + 0.1:
+    faults.append("PHASE wrong (amplitude / r^-1 OK) - per-point pre-phase"
+                  " exp(-ik(x_i^2+y_i^2)/2z_i) and bin cross-terms are"
+                  " missing or mis-signed")
+if max(ph_only, amp_only) < 0.85:
+    faults.append("ALIASING: sampling - band-limit transfer/LUT to optical"
+                  " passband or supersample-then-crop")
+if ratio < 0.05 or ratio > 20.0:
+    faults.append("FATAL total field energy ratio=%.3g: check bin weights and"
+                  " fft2/ifft2 normalization + fftshift order" % ratio)
 print("__DIAG__sim=%.3f phOnly=%.3f ampOnly=%.3f signFlip=%.3f E_ratio=%.3g | "
       "accuracy fault: %s" % (full, ph_only, amp_only, flip, ratio,
                               ("; ".join(faults) or "structural / unattributed")))
@@ -309,6 +328,7 @@ class State(TypedDict):
   num_points: int
   idea: str
   code: str
+  prev_code: str
   feedback: str
   prev_feedback: str
   retries: int
@@ -407,8 +427,9 @@ def planner(state: State) -> dict:
         " torch.compile).\n- Scale cleanly up to N = 100,000 points within 16GB"
         " VRAM and reduce complexity below O(N*H*W).\n- Propose an approach"
         " structurally distinct from History.\n\nOutput STRICTLY 2"
-        " lines:\nApproach: <short name>\nMethod: <1 sentence describing the math,"
-        " tensor shapes, and complexity>"
+        " lines (the Approach name MUST start with the bracketed family id,"
+        f" e.g. `[{target}]`):\nApproach: [<family-id>] <short name>\nMethod:"
+        " <1 sentence describing the math, tensor shapes, and complexity>"
     )
 
   def parse(res: str) -> str:
@@ -436,6 +457,16 @@ def planner(state: State) -> dict:
     if _max_idea_sim(alt, ideas) < dup:
       idea = alt
 
+  # Island-archive integrity: if the model ignored the mandatory family tag,
+  # pin it to the target so stats/_target_island never misfile an entry by
+  # loose keyword matching (e.g. "No Matmul" counting as the low-rank island).
+  if classify(idea) == "other":
+    idea = (
+        re.sub(r"(?i)^approach:\s*", f"Approach: [{target}] ", idea, count=1)
+        if idea.lower().startswith("approach:")
+        else f"Approach: [{target}] {idea}"
+    )
+
   fam = classify(idea)
   print(f"\n[{step:02d}/{MAX_STEPS}] [{fam}] {idea}")
   return {
@@ -449,17 +480,33 @@ def planner(state: State) -> dict:
 
 
 def coder(state: State) -> dict:
+  fb = state["feedback"]
   err_ctx = (
       f"\nPrevious attempt:\n```python\n{state['code']}\n```\nError:"
-      f" {state['feedback']}\nFix the error while strictly implementing the"
+      f" {fb}\nFix the error while strictly implementing the"
       " proposed algorithm.\n"
-      if state["feedback"]
+      if fb
       else ""
+  )
+  # Feed the two-stage diagnostic's fault attribution (PHASE-SIGN / SCALING /
+  # ALIASING / FATAL) directly into the repair, not just the raw assertion.
+  fix = (
+      "\nAttributed fault — apply this recipe before"
+      " rewriting:" + "".join(f"\n  - {FIX_HINTS[t]}" for t in FAULT_TOKENS if t in fb)
+      if any(t in fb for t in FAULT_TOKENS)
+      else ""
+  )
+  memo = _error_memo(state["history"])
+  trap = (
+      f"\nRECURRING bug already seen in history: `{memo}` — object_data has"
+      " EXACTLY 3 columns (x, y, z): index 0..2 only. Check every tensor"
+      " shape/index (H=1080, W=1920) against the coordinate spec before"
+      " indexing." if memo else ""
   )
 
   prompt = (
       "Implement this algorithm from scratch into"
-      f" `function`:\n{state['idea']}\n{err_ctx}\nCoordinate & phase"
+      f" `function`:\n{state['idea']}\n{err_ctx}{fix}{trap}\nCoordinate & phase"
       f" conventions:\n```python\n{COORD_SPEC}\n```\n\nRules:\n- Always start"
       " your code with `import torch`.\n- Write a clean, concise"
       " implementation of the proposed algorithm (avoid verbose comments).\n-"
@@ -475,7 +522,11 @@ def coder(state: State) -> dict:
   txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.DOTALL)
   m = re.search(r"```(?:python)?\s*\n(.*?)\s*```", txt, re.DOTALL)
   code = m.group(1).strip() if m else txt.strip()
-  return {"code": code, "retries": state["retries"] + 1}
+  return {
+      "code": code,
+      "prev_code": state["code"] or state.get("prev_code", ""),
+      "retries": state["retries"] + 1,
+  }
 
 
 def reviewer(state: State) -> dict:
@@ -489,6 +540,16 @@ def reviewer(state: State) -> dict:
   if code.strip() == state["best_code"].strip():
     print("  [NG] Identical to base code")
     return {"feedback": "Identical to base code", "prev_feedback": prev_fb}
+
+  # Identical-code retry guard: the coder previously could re-emit the last
+  # (failed) candidate verbatim, burning a retry on a byte-identical program.
+  if code.strip() and code.strip() == state.get("prev_code", "").strip():
+    print("  [NG] Identical to previous attempt")
+    return {
+        "feedback": "Identical to previous attempt (byte-for-byte rewrite"
+                    " rejected — change the failing lines, not just comments)",
+        "prev_feedback": prev_fb,
+    }
 
   try:
     ast.parse(code)
@@ -650,6 +711,7 @@ if __name__ == "__main__":
       "num_points": num_points,
       "idea": "",
       "code": "",
+      "prev_code": "",
       "feedback": "",
       "prev_feedback": "",
       "retries": 0,
