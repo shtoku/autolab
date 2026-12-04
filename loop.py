@@ -11,7 +11,7 @@ from langgraph.graph import END, START, StateGraph
 
 MAX_STEPS = int(os.getenv("MAX_STEPS", "5"))
 HISTORY_FILE = "reports/history.md"
-HISTORY_WINDOW = int(os.getenv("HISTORY_WINDOW", "15"))
+HISTORY_WINDOW = int(os.getenv("HISTORY_WINDOW", "10"))
 
 STRATA_BASE_URL = os.getenv("STRATA_BASE_URL", "http://localhost:8080")
 STRATA_OPENAI_URL = f"{STRATA_BASE_URL}/v1"
@@ -19,9 +19,9 @@ KEEP_MODELS_LOADED = os.getenv("KEEP_MODELS_LOADED", "0") == "1"
 
 PLANNER_CFG = {
     "model": "default",
-    "temperature": 1.0,
+    "temperature": 1.15,
     "top_p": 0.98,
-    "presence_penalty": 0.6,
+    "presence_penalty": 0.9,
     "max_tokens": 4096,
     "reasoning_budget_tokens": 1500,
     "reasoning_budget_message": (
@@ -117,20 +117,93 @@ def classify(text: str) -> str:
   return "other"
 
 
-def _island_tally(history: list[str]) -> dict:
-  counts = {k: 0 for k in ISLANDS}
-  counts["other"] = 0
+FAULT_TOKENS = ("PHASE-SIGN", "PHASE wrong", "SCALING", "ALIASING", "FATAL")
+
+# Fault -> actionable recipe fed back into planner/coder prompts. Attributing
+# the failure (phase vs r^-1 scaling vs aliasing vs speed) prevents the
+# history's recurring pattern of re-attempting the same family with the same
+# conjugated-phase / under-banded bug.
+FIX_HINTS = {
+    "PHASE-SIGN": "conjugated phase: use exp(+ikr)/r per COORD_SPEC (a"
+                  " signFlip score near 0.9 proves the kernel was exp(-ikr))",
+    "PHASE wrong": "carry the per-point pre-phase exp(-ik(x_i^2+y_i^2)/2z_i)"
+                   " and bin-center cross terms; unit-check phase vs"
+                   " prepare._exact_field on ~8 points before scaling to N",
+    "SCALING": "keep the 1/z_i (paraxial) amplitude factor with per-bin weight"
+               " exp(ikz_b)/z_b; ampOnly~0.93 with bad phase means only the"
+               " phase model is wrong, do not touch amplitudes",
+    "ALIASING": "kernel/transfer function under-samples the 6.4um grid:"
+                " band-limit H(fx,fy) to the optical passband and/or"
+                " supersample-then-crop; do not widen the LUT stencil",
+    "FATAL": "total-energy ratio diverged -> check bin weights and FFT"
+             " normalization (fft2/ifft2 scale, fftshift/ifftshift ordering)",
+    "slow": "accuracy already >= 0.92 here: change ONLY constants/complexity"
+            " (batch the bin/loop dimension, kill per-tile python loops);"
+            " do not redesign the math",
+}
+
+
+def _family_stats(history: list[str]) -> dict:
+  st = {k: {"n": 0, "best": 0.0, "faults": set(), "slow": False}
+        for k in list(ISLANDS) + ["other"]}
   for line in history:
-    f = classify(line)
-    counts[f] = counts.get(f, 0) + 1
-  return counts
+    s = st.setdefault(classify(line), {"n": 0, "best": 0.0, "faults": set(),
+                                       "slow": False})
+    s["n"] += 1
+    for m in re.finditer(r"sim[:=]([-\d.]+)", line):
+      try:
+        s["best"] = max(s["best"], float(m.group(1)))
+      except ValueError:
+        pass
+    for tok in FAULT_TOKENS:
+      if tok in line:
+        s["faults"].add(tok)
+    m = re.search(r"DROP \(\d+(?:\.\d+)?ms, sim:([\d.]+)\)", line)
+    if m and float(m.group(1)) >= 0.92:
+      s["slow"] = True
+  return st
+
+
+def _island_tally(history: list[str]) -> dict:
+  return {k: v["n"] for k, v in _family_stats(history).items()}
 
 
 def _target_island(history: list[str], step: int) -> str:
-  c = _island_tally(history)
-  mn = min(c.get(k, 0) for k in ISLANDS)
-  cand = [k for k in ISLANDS if c.get(k, 0) == mn]
-  return cand[step % len(cand)]
+  st = _family_stats(history)
+  champ = next(
+      (classify(l) for l in reversed(history) if l.startswith("KEEP")), None
+  )
+  # Anti mode-collapse: never force the champion's own family (the history's
+  # repeated paraxial variants all came from re-entering the winning island).
+  cand = [k for k in ISLANDS if k != champ] or list(ISLANDS)
+
+  def score(k):
+    s = st[k]
+    # slow-but-accurate islands are the most promising (math validated, only
+    # constants wrong), then best-similarity seen, then fewest attempts.
+    return (1 if s["slow"] else 0, min(max(s["best"], 0.0), 1.0), -s["n"])
+
+  ranked = sorted(cand, key=score, reverse=True)
+  best = score(ranked[0])
+  # near-ties (within 0.05 best-sim, same slow-flag tier) rotate across steps
+  # so two promising islands (e.g. fmm @sim1.0-slow and lut @sim0.99-slow)
+  # alternate instead of one hogging every step.
+  top = [k for k in ranked
+         if score(k)[0] == best[0] and best[1] - score(k)[1] <= 0.05]
+  return top[step % len(top)]
+
+
+def _compact_fb(fb: str) -> str:
+  # The 90-char DROP field previously truncated the phase/amplitude diagnosis
+  # ("...| accur"), so fault attribution never reached the planner or report.
+  if "accuracy fault:" in fb:
+    m = re.search(r"sim=([-\d.]+).*?signFlip=([-\d.]+)", fb)
+    head = f"sim={m.group(1)}" if m else "low-acc"
+    if m and float(m.group(2)) > 0.8:
+      head += " PHASE-SIGN"
+    fault = fb.partition("accuracy fault:")[2].strip()
+    return f"{head} | FAULT: {fault[:72]}"
+  return fb[:90]
 
 
 def _max_idea_sim(idea: str, ideas: list[str]) -> float:
@@ -161,17 +234,23 @@ amp_only = sim(rc(torch.polar(ac, pr)), rc(ref))   # CAND amp + ref phase
 flip     = sim(rc(torch.polar(ac, -pc)), rc(ref))  # CAND phase sign-negated
 sc, sr = float(torch.abs(torch.sum(c))), float(torch.abs(torch.sum(ref)))
 ratio = sc / (sr + 1e-9)
-faults = []
-if flip > full + 0.15 and flip >= 0.85:
-    faults.append("PHASE-SIGN flip: use exp(+ikr) convention, not exp(-ikr)")
-if ph_only >= 0.85 and ph_only > amp_only + 0.1:
-    faults.append("amplitude / r^-1 SCALING wrong (phase OK)")
-if amp_only >= 0.85 and amp_only > ph_only + 0.1:
-    faults.append("PHASE wrong (amplitude / r^-1 OK)")
-if max(ph_only, amp_only) < 0.85:
-    faults.append("sampling / ALIASING: neither amp nor phase alone recovers")
-if ratio < 0.05 or ratio > 20.0:
-    faults.append("FATAL total field energy ratio=%.3g (sum near-zero or blown up)" % ratio)
+ faults = []
+ if flip > full + 0.15 and flip >= 0.85:
+     faults.append("PHASE-SIGN flip: use exp(+ikr) convention, not exp(-ikr)"
+                   " (kernel was conjugated)")
+ if ph_only >= 0.85 and ph_only > amp_only + 0.1:
+     faults.append("SCALING: amplitude / r^-1 wrong (phase OK) - restore 1/z_i"
+                   " weights exp(ikz_b)/z_b")
+ if amp_only >= 0.85 and amp_only > ph_only + 0.1:
+     faults.append("PHASE wrong (amplitude / r^-1 OK) - per-point pre-phase"
+                   " exp(-ik(x_i^2+y_i^2)/2z_i) and bin cross-terms are"
+                   " missing or mis-signed")
+ if max(ph_only, amp_only) < 0.85:
+     faults.append("ALIASING: sampling - band-limit transfer/LUT to optical"
+                   " passband or supersample-then-crop")
+ if ratio < 0.05 or ratio > 20.0:
+     faults.append("FATAL total field energy ratio=%.3g: check bin weights and"
+                   " fft2/ifft2 normalization + fftshift order" % ratio)
 print("__DIAG__sim=%.3f phOnly=%.3f ampOnly=%.3f signFlip=%.3f E_ratio=%.3g | "
       "accuracy fault: %s" % (full, ph_only, amp_only, flip, ratio,
                               ("; ".join(faults) or "structural / unattributed")))
@@ -276,22 +355,37 @@ def planner(state: State) -> dict:
   step = state["step"] + 1
   hist = "\n".join(state["history"][-HISTORY_WINDOW:]) or "None"
   ideas = state.get("ideas", [])
-  tally = _island_tally(state["history"])
+  stats = _family_stats(state["history"])
   target = _target_island(state["history"], step)
   tmethod, tanalogy = ISLANDS[target]
 
-  tally_line = ", ".join(f"{k}={tally.get(k, 0)}" for k in ISLANDS)
-  untried = [k for k in ISLANDS if tally.get(k, 0) == 0]
+  tally_line = ", ".join(
+      f"{k}: n={stats[k]['n']}, bestSim={stats[k]['best']:.2f}"
+      + (", SLOW-BUT-ACCURATE" if stats[k]["slow"] else "")
+      + (f", faults={sorted(stats[k]['faults'])}" if stats[k]["faults"] else "")
+      for k in ISLANDS
+  )
+  untried = [k for k in ISLANDS if stats[k]["n"] == 0]
   recent = "; ".join(i[:90] for i in ideas[-6:]) or "None"
 
+  tfaults = stats[target]["faults"] | ({"slow"} if stats[target]["slow"] else set())
+  fault_block = (
+      "\nKNOWN failure modes for family '" + target + "' — the design MUST"
+      " neutralize each one up front:"
+      + "".join(f"\n  - {t}: {FIX_HINTS[t]}" for t in sorted(tfaults))
+      if tfaults else ""
+  )
+
   archive_block = (
-      f"\nIsland archive (attempts per family): {tally_line}."
+      f"\nIsland archive (attempts / best similarity ever seen per family):"
+      f" {tally_line}."
       f"\nMANDATORY this step: the Approach MUST belong to family"
-      f" '{target}' (least-explored island, {tally.get(target, 0)} attempts) and"
-      f" be structurally distinct from every History entry and every Recent"
-      f" idea."
+      f" '{target}' (most-promising under-explored island, excluding the"
+      f" champion's family) and be structurally distinct from every History"
+      f" entry and every Recent idea."
       f"\n{target} method hint: {tmethod}"
       f"\n{target} cross-domain analogy: {tanalogy}"
+      + fault_block
       + (f"\nStill-unexplored islands to prefer over the current champion's"
          f" family: {', '.join(untried)}." if untried else "")
       + f"\nRecent ideas to AVOID duplicating: {recent}\n"
@@ -329,12 +423,14 @@ def planner(state: State) -> dict:
   # Idea-diversity gate: if the proposal is a near-duplicate of a recent idea,
   # force ONE re-plan pinned to the under-explored island.
   dup = _max_idea_sim(idea, ideas)
-  if dup > 0.82:
+  if dup > 0.78:
     forced = (
         "\nYour previous proposal was a near-duplicate (similarity"
         f" {dup:.0%}). Re-invent: pick a DIFFERENT family from the champion and"
-        f" you MUST use '{target}' ({tanalogy}) — do not reuse the paraxial"
-        " outer-product champion."
+        f" you MUST use '{target}' ({tanalogy})"
+        + (f"; sidestep its known faults: {'; '.join(sorted(tfaults))}"
+           if tfaults else "")
+        + " — do not reuse the paraxial outer-product champion."
     )
     alt = parse(invoke_llm(PLANNER_CFG, build_prompt(forced), unload_after=False))
     if _max_idea_sim(alt, ideas) < dup:
@@ -441,7 +537,7 @@ def evaluator(state: State) -> dict:
   summary = f"[{fam}] {base}"[:300]
 
   if state["feedback"] != "OK":
-    entry = f"DROP ({state['feedback'][:90]}) | {summary}"
+    entry = f"DROP ({_compact_fb(state['feedback'])}) | {summary}"
     print(f"  -> {entry}")
     log_history(entry)
     return {"history": state["history"] + [entry]}
@@ -496,7 +592,9 @@ def next_after_review(state: State) -> Literal["coder", "evaluator"]:
   if fb == "OK" or state["retries"] >= 3:
     return "evaluator"
   if _is_fatal(fb):
-    return "evaluator"
+    # One recipe-guided repair attempt: FATAL now carries fftshift/normalization
+    # fix hints instead of an unconditional DROP.
+    return "coder" if state["retries"] < 1 else "evaluator"
   if fb == state["prev_feedback"]:
     return "evaluator"
   return "coder"
