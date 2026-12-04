@@ -19,8 +19,10 @@ KEEP_MODELS_LOADED = os.getenv("KEEP_MODELS_LOADED", "0") == "1"
 
 PLANNER_CFG = {
     "model": "default",
-    "temperature": 1.15,
-    "top_p": 0.98,
+    # 1.15 produced malformed double family tags ("[lut] [lut]", "[fmm] <fmm>")
+    # that corrupted island stats; island forcing now supplies the diversity.
+    "temperature": 0.95,
+    "top_p": 0.95,
     "presence_penalty": 0.9,
     "max_tokens": 4096,
     "reasoning_budget_tokens": 1500,
@@ -335,6 +337,16 @@ class State(TypedDict):
   history: list[str]
   ideas: list[str]
   step: int
+  # Slow-but-accurate archive: history discarded 4 designs at sim>=0.92
+  # (4311/2599/3187/1479ms) whose math was validated — only the constant
+  # factor was wrong. Keep the code so the next step is a speed-surgery
+  # hill-climb on it instead of a from-scratch re-invention.
+  alt_code: str
+  alt_ms: float
+  alt_idea: str
+  alt_fam: str
+  alt_tries: int
+  surgery: bool
 
 
 def _is_fatal(fb: str) -> bool:
@@ -373,7 +385,44 @@ def update_report() -> None:
 
 def planner(state: State) -> dict:
   step = state["step"] + 1
-  hist = "\n".join(state["history"][-HISTORY_WINDOW:]) or "None"
+
+  # --- Speed-surgery step ---------------------------------------------------
+  # A validated-but-slow candidate (sim >= 0.92) exists in the archive:
+  # skip the planner LLM and force a constants/complexity-only edit of its
+  # exact code (FIX_HINTS["slow"]). This hill-climbs 4311->? ms designs that
+  # history previously threw away, and lets the champion's family be tuned
+  # without re-introducing paraxial mode collapse (math is frozen).
+  alt_code = state.get("alt_code", "")
+  if alt_code and state.get("alt_tries", 0) < 2:
+    fam = state.get("alt_fam", "other")
+    idea = (
+        f"Approach: [{fam}] Speed-only surgery on validated candidate"
+        f" (prev {state.get('alt_ms', 0)}ms, sim>=0.92) — keep the exact math,"
+        " weights and phase model; change ONLY batching, vectorization of"
+        " tile/box/bin Python loops, patch/LUT footprint and dtypes to beat"
+        f" {round(state['best_ms'] * 0.95, 1)}ms"
+    )
+    print(f"\n[{step:02d}/{MAX_STEPS}] [{fam}] {idea}")
+    return {
+        "idea": idea,
+        "feedback": "",
+        "prev_feedback": "",
+        "retries": 0,
+        "ideas": state.get("ideas", []) + [idea],
+        "step": step,
+        "surgery": True,
+    }
+
+  hist_win = state["history"][-HISTORY_WINDOW:]
+  # Champion KEEP lines and slow-but-accurate DROPs stay visible even after
+  # they age out of the sliding window — they encode what already works.
+  must = [
+      l for l in state["history"]
+      if l.startswith("KEEP")
+      or re.search(r"DROP \(\d+(?:\.\d+)?ms, sim:(?:0\.9[2-9][0-9]*|1\.0)\)", l)
+  ]
+  pre = [l for l in must[-4:] if l not in hist_win]
+  hist = "\n".join(pre + hist_win) or "None"
   ideas = state.get("ideas", [])
   stats = _family_stats(state["history"])
   target = _target_island(state["history"], step)
@@ -408,7 +457,12 @@ def planner(state: State) -> dict:
       + fault_block
       + (f"\nStill-unexplored islands to prefer over the current champion's"
          f" family: {', '.join(untried)}." if untried else "")
-      + f"\nRecent ideas to AVOID duplicating: {recent}\n"
+      +        f"\nRecent ideas to AVOID duplicating: {recent}\n"
+       + (f"\nValidated-but-slow archive: family '{state['alt_fam']}' at"
+          f" {state['alt_ms']}ms already reaches sim>=0.92 (math correct,"
+          " constant factor wrong) — if you propose that family, design for"
+          " batched tensor ops with zero Python tile/box/bin loops."
+          if state.get("alt_code") else "")
   )
 
   def build_prompt(extra: str) -> str:
@@ -467,6 +521,14 @@ def planner(state: State) -> dict:
         else f"Approach: [{target}] {idea}"
     )
 
+  # Normalize malformed double tags ("[lut] [lut] ...") into one family tag.
+  idea = re.sub(
+      r"(?i)^(approach:\s*)(\[[a-z0-9-]+\])(?:\s*\[[a-z0-9-]+\])+",
+      r"\1\2",
+      idea,
+      count=1,
+  )
+
   fam = classify(idea)
   print(f"\n[{step:02d}/{MAX_STEPS}] [{fam}] {idea}")
   return {
@@ -476,11 +538,46 @@ def planner(state: State) -> dict:
       "retries": 0,
       "ideas": ideas + [idea],
       "step": step,
+      "surgery": False,
   }
 
 
 def coder(state: State) -> dict:
   fb = state["feedback"]
+
+  rules = (
+    "\nRules:\n- Always start"
+    " your code with `import torch`.\n- Write a clean, concise"
+    " implementation of the proposed algorithm (avoid verbose comments).\n-"
+    " Exact signature: `function(object_data: torch.Tensor, width: int,"
+    " height: int, pitch: float, wavelength: float) -> torch.Tensor`.\n-"
+    " Return complex `(height, width)` tensor on `object_data.device` (handle"
+    " N = 0 up to N = 100,000 within 16GB VRAM).\n- Pure PyTorch only (no"
+    " numpy, scipy, or torch.compile).\nOutput ONLY Python code inside"
+    " ```python ... ```."
+  )
+
+  if state.get("surgery"):
+    # Speed-only hill-climb on the archived sim>=0.92 candidate: freeze the
+    # math, edit only parallelism/constants. prev_code = alt_code so the
+    # reviewer rejects a byte-identical no-op "repair".
+    alt = state.get("alt_code", "")
+    prompt = (
+        "Surgical SPEED-ONLY edit of this VALIDATED working code (its"
+        f" accuracy is already >= 0.92):\n```python\n{alt}\n```\nGoal:"
+        f"\n{state['idea']}\n" + FIX_HINTS["slow"] + "\nCoordinate & phase"
+        f" conventions (unchanged):\n```python\n{COORD_SPEC}\n```\n" + rules
+    )
+    txt = invoke_llm(CODER_CFG, prompt, unload_after=True)
+    txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.DOTALL)
+    m = re.search(r"```(?:python)?\s*\n(.*?)\s*```", txt, re.DOTALL)
+    code = m.group(1).strip() if m else txt.strip()
+    return {
+        "code": code,
+        "prev_code": alt or state["code"],
+        "retries": state["retries"] + 1,
+    }
+
   err_ctx = (
       f"\nPrevious attempt:\n```python\n{state['code']}\n```\nError:"
       f" {fb}\nFix the error while strictly implementing the"
@@ -601,7 +698,10 @@ def evaluator(state: State) -> dict:
     entry = f"DROP ({_compact_fb(state['feedback'])}) | {summary}"
     print(f"  -> {entry}")
     log_history(entry)
-    return {"history": state["history"] + [entry]}
+    upd = {"history": state["history"] + [entry]}
+    if state.get("surgery"):  # surgery never reached eval: still count it
+      upd["alt_tries"] = state.get("alt_tries", 0) + 1
+    return upd
 
   with open("train.py", "w", encoding="utf-8") as f:
     f.write(state["code"] + "\n")
@@ -632,6 +732,8 @@ def evaluator(state: State) -> dict:
         "best_code": state["code"],
         "best_ms": res["time_ms"],
         "history": state["history"] + [entry],
+        "alt_code": "", "alt_ms": 0.0, "alt_idea": "", "alt_fam": "",
+        "alt_tries": 0,
     }
 
   with open("train.py", "w", encoding="utf-8") as f:
@@ -645,7 +747,22 @@ def evaluator(state: State) -> dict:
   entry = f"DROP ({reason}) | {summary}"
   print(f"  -> {entry}")
   log_history(entry)
-  return {"history": state["history"] + [entry]}
+  upd = {"history": state["history"] + [entry]}
+  if res.get("valid") and res.get("sim", 0) >= 0.92:
+    # Accurate-but-slow: archive the CODE (not just the log line) so the next
+    # step is a speed-surgery hill-climb instead of a from-scratch design.
+    upd.update({
+        "alt_code": state["code"], "alt_ms": res["time_ms"],
+        "alt_idea": state["idea"], "alt_fam": fam,
+    })
+    if state.get("surgery"):
+        tries = state.get("alt_tries", 0) + 1
+        upd["alt_tries"] = tries
+        if tries >= 2:
+            upd["alt_code"] = ""  # surgery exhausted: back to re-invention
+    else:
+        upd["alt_tries"] = 0
+  return upd
 
 
 def next_after_review(state: State) -> Literal["coder", "evaluator"]:
@@ -656,6 +773,12 @@ def next_after_review(state: State) -> Literal["coder", "evaluator"]:
     # One recipe-guided repair attempt: FATAL now carries fftshift/normalization
     # fix hints instead of an unconditional DROP.
     return "coder" if state["retries"] < 1 else "evaluator"
+  # Attributed accuracy fault (from the two-stage diagnostic): the fault
+    # recipe is already in the repair prompt, so ONE targeted retry suffices;
+    # history burned 3 full coder passes per step re-writing the same broken
+    # math. After that, drop the idea and let the planner re-invent.
+  if fb.startswith("Low accuracy") or "rec_sim=" in fb:
+    return "coder" if state["retries"] < 2 else "evaluator"
   if fb == state["prev_feedback"]:
     return "evaluator"
   return "coder"
@@ -718,5 +841,7 @@ if __name__ == "__main__":
       "history": hist,
       "ideas": [],
       "step": 0,
+      "alt_code": "", "alt_ms": 0.0, "alt_idea": "", "alt_fam": "",
+      "alt_tries": 0, "surgery": False,
   })
   print(f"\nDone! Best: {final['best_ms']}ms ({time.perf_counter() - t0:.1f}s)")
