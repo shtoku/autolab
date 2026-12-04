@@ -11,7 +11,12 @@ from langgraph.graph import END, START, StateGraph
 
 MAX_STEPS = int(os.getenv("MAX_STEPS", "5"))
 HISTORY_FILE = "reports/history.md"
-HISTORY_WINDOW = int(os.getenv("HISTORY_WINDOW", "10"))
+# Window widened 10 -> 14: at 10 the near-miss slow designs (sim 0.90-0.92)
+# that the archive tier reuses aged out of the planner context too fast.
+HISTORY_WINDOW = int(os.getenv("HISTORY_WINDOW", "14"))
+# Archive tier widened 0.92 -> 0.90: history dropped 0.914 / 0.9023 slow
+# designs that were one small band-limit/pre-phase fix away from target.
+ARCHIVE_SIM = float(os.getenv("ARCHIVE_SIM", "0.90"))
 
 STRATA_BASE_URL = os.getenv("STRATA_BASE_URL", "http://localhost:8080")
 STRATA_OPENAI_URL = f"{STRATA_BASE_URL}/v1"
@@ -96,7 +101,13 @@ ISLANDS = {
 
 def classify(text: str) -> str:
   t = (text or "").lower()
-  m = re.match(r"\s*(?:approach:\s*)?\[([a-z0-9][a-z0-9-]*)\]", t)
+  m = re.match(r"\s*(?:approach:\s*)?\[([a-z0-9-]*)\]", t)
+  if m and m.group(1) in ISLANDS:
+    return m.group(1)
+  # History lines are "KEEP/DROP (...) | [fam] ..." — the evaluator's tag is
+  # authoritative; keyword fallback alone misfiled e.g. "Separable Chirp-LUT
+  # ... Matmul" [lut] designs as the low-rank island.
+  m = re.search(r"\|\s*\[([a-z0-9-]+)\]", t)
   if m and m.group(1) in ISLANDS:
     return m.group(1)
   kw = {
@@ -119,7 +130,27 @@ def classify(text: str) -> str:
   return "other"
 
 
-FAULT_TOKENS = ("PHASE-SIGN", "PHASE wrong", "SCALING", "ALIASING", "FATAL")
+FAULT_TOKENS = ("PHASE-SIGN", "PHASE wrong", "SCALING", "ALIASING", "FATAL",
+                "OOM", "DEPTH")
+# Tokens that never reach history verbatim (error strings differ) are matched
+# through these aliases so _family_stats attributes them to the island.
+FAULT_PATTERNS = {
+    "OOM": ("ut of memory", "OutOfMemory"),
+    "DEPTH": ("DEPTH:", "depths=["),
+}
+
+
+def _faults_in(text: str) -> list[str]:
+  out = [t for t in FAULT_TOKENS if t in (text or "")]
+  for tok, pats in FAULT_PATTERNS.items():
+    if tok not in out and any(p in (text or "") for p in pats):
+      out.append(tok)
+  return out
+
+
+# Faults that mean "the math itself was wrong" — used to poison an island's
+# forcing score once it accumulates them (fmm burned 5 steps this way).
+FATAL_FAULTS = {"PHASE-SIGN", "PHASE wrong", "ALIASING", "FATAL", "DEPTH"}
 
 # Fault -> actionable recipe fed back into planner/coder prompts. Attributing
 # the failure (phase vs r^-1 scaling vs aliasing vs speed) prevents the
@@ -139,9 +170,21 @@ FIX_HINTS = {
                 " supersample-then-crop; do not widen the LUT stencil",
     "FATAL": "total-energy ratio diverged -> check bin weights and FFT"
              " normalization (fft2/ifft2 scale, fftshift/ifftshift ordering)",
-    "slow": "accuracy already >= 0.92 here: change ONLY constants/complexity"
-            " (batch the bin/loop dimension, kill per-tile python loops);"
-            " do not redesign the math",
+    "OOM": "16GB VRAM at N=100,000: use complex64; a full (N,H) or (N,W)"
+           " complex buffer is ~0.9GB each — chunk N into <=32768-row blocks"
+           " accumulated with scatter_add into one (H,W) buffer and `del`"
+           " per-bin intermediates; never allocate per-(box,tile)-pair grids",
+    "DEPTH": "dry-run gate = N=64 at ONE plane (z=0.300); eval gate = min sim"
+             " over z=0.297/0.300/0.303 at FULL N — designs that replace"
+             " per-point z_i by a bin/box center pass dry-run then die at"
+             " eval (history: rec_sim 0.27-0.49 five times): keep per-point"
+             " exp(ikz_i)/z_i weights and pre-phase, bin ONLY the quadratic"
+             " term with bin width dz <= ~1mm (bin-center phase error"
+             " k*r_max^2*dz/(2z^2) must stay < pi for r_max ~ 6mm)",
+    "slow": "accuracy is at/near target here: change ONLY constants/complexity"
+            " (batch the bin/loop dimension, kill per-tile python loops); the"
+            " ONLY math change allowed is the single minimal phase/band-limit"
+            " fix stated above, if any — do not redesign",
 }
 
 
@@ -157,12 +200,12 @@ def _family_stats(history: list[str]) -> dict:
         s["best"] = max(s["best"], float(m.group(1)))
       except ValueError:
         pass
-    for tok in FAULT_TOKENS:
-      if tok in line:
-        s["faults"].add(tok)
+    s["faults"].update(_faults_in(line))
     m = re.search(r"DROP \(\d+(?:\.\d+)?ms, sim:([\d.]+)\)", line)
     if m and float(m.group(1)) >= 0.92:
       s["slow"] = True
+  for s in st.values():
+    s["fatal"] = len(s["faults"] & FATAL_FAULTS)
   return st
 
 
@@ -170,28 +213,46 @@ def _island_tally(history: list[str]) -> dict:
   return {k: v["n"] for k, v in _family_stats(history).items()}
 
 
+def _champion_family(history: list[str]) -> str | None:
+  # classify() on a whole KEEP line falls back to loose keywords (a "[lut]"
+  # champion mentioning "Separable ... Convolution" misfiled as low-rank);
+  # prefer the evaluator's explicit `| [fam]` tag.
+  for l in reversed(history):
+    if l.startswith("KEEP"):
+      m = re.search(r"\|\s*\[([a-z0-9-]+)\]", l)
+      return m.group(1) if m and m.group(1) in ISLANDS else classify(l)
+  return None
+
+
 def _target_island(history: list[str], step: int) -> str:
   st = _family_stats(history)
-  champ = next(
-      (classify(l) for l in reversed(history) if l.startswith("KEEP")), None
-  )
-  # Anti mode-collapse: never force the champion's own family (the history's
-  # repeated paraxial variants all came from re-entering the winning island).
-  cand = [k for k in ISLANDS if k != champ] or list(ISLANDS)
+  champ = _champion_family(history)
+  # Anti mode-collapse: prefer islands other than the champion's. But an
+  # absolute ban over-explores dead ends: history burned 5 steps forcing fmm
+  # (DEPTH/ALIASING blowups) while never refining the winning lut family.
+  # Re-admit the champion once every other island has >=2 math-fatal faults
+  # and no slow-but-accurate candidate.
+  others = [k for k in ISLANDS if k != champ]
+  exhausted = [k for k in others
+               if st[k]["fatal"] >= 2 and not st[k]["slow"]]
+  cand = others if len(exhausted) < len(others) else list(ISLANDS)
 
   def score(k):
     s = st[k]
     # slow-but-accurate islands are the most promising (math validated, only
-    # constants wrong), then best-similarity seen, then fewest attempts.
-    return (1 if s["slow"] else 0, min(max(s["best"], 0.0), 1.0), -s["n"])
+    # constants wrong), then best-similarity seen minus a penalty per
+    # math-fatal fault, then fewest attempts.
+    return (1 if s["slow"] else 0,
+            max(min(max(s["best"], 0.0), 1.0) - 0.2 * s["fatal"], 0.0),
+            -s["n"])
 
   ranked = sorted(cand, key=score, reverse=True)
   best = score(ranked[0])
-  # near-ties (within 0.05 best-sim, same slow-flag tier) rotate across steps
-  # so two promising islands (e.g. fmm @sim1.0-slow and lut @sim0.99-slow)
-  # alternate instead of one hogging every step.
-  top = [k for k in ranked
-         if score(k)[0] == best[0] and best[1] - score(k)[1] <= 0.05]
+  # Rotation pool: same slow-tier, best-sim gap widened 0.05 -> 0.25 (after
+  # the fatal penalty fmm@0.8 vs low-rank@1.0 was outside the old window, so
+  # one island hogged every step instead of alternating).
+  top = [k for k in ranked[:3]
+         if score(k)[0] == best[0] and best[1] - score(k)[1] <= 0.25]
   return top[step % len(top)]
 
 
@@ -211,7 +272,9 @@ def _compact_fb(fb: str) -> str:
 def _max_idea_sim(idea: str, ideas: list[str]) -> float:
   a = (idea or "").lower()
   best = 0.0
-  for p in ideas[-8:]:
+  # Wider window: history's near-identical LUT-scatter+pre-phase redesigns
+  # were 9-10 ideas apart and slipped past the old 8-idea / 0.78 gate.
+  for p in ideas[-12:]:
     best = max(best, SequenceMatcher(None, a, (p or "").lower()).ratio())
   return best
 
@@ -240,19 +303,25 @@ DIAG_SRC = '''
 import torch, prepare as P, _cand
 if torch.cuda.is_available():
     torch.cuda.empty_cache()
-pts = P.OBJECT_DATA[:8]  # tiny probe: fault attribution is O(N*H*W); keep
-                        # it alive even when the LLM server holds VRAM
+pts = P.OBJECT_DATA[:48]  # >K_z points per z-bin so binning/faults behave
+                          # like full N, but a SMALLER peak than dry_run's own
+                          # 64-pt reference batch -> DIAG can attribute faults
+                          # even when the LLM server hogs the GPU
 W, H, pw, wl = P.WIDTH, P.HEIGHT, P.PITCH, P.WAVELENGTH
 ref = P._exact_field(pts, W, H, pw, wl)
 c = _cand.function(pts, W, H, pw, wl)
-rc = lambda u: P._reconstruct_amp(u, P.DISTANCE)
+rc = lambda u, z: P._reconstruct_amp(u, z)
 sim = P._sim
-full = sim(rc(c), rc(ref))
+full = sim(rc(c, P.DISTANCE), rc(ref, P.DISTANCE))
+dsims = [sim(rc(c, z), rc(ref, z)) for z in P.EVAL_DEPTHS]
 ac, ar = torch.abs(c), torch.abs(ref)
 pc, pr = torch.angle(c), torch.angle(ref)
-ph_only  = sim(rc(torch.polar(ar, pc)), rc(ref))   # ref amp + CAND phase
-amp_only = sim(rc(torch.polar(ac, pr)), rc(ref))   # CAND amp + ref phase
-flip     = sim(rc(torch.polar(ac, -pc)), rc(ref))  # CAND phase sign-negated
+ph_only  = sim(rc(torch.polar(ar, pc), P.DISTANCE),
+               rc(ref, P.DISTANCE))               # ref amp + CAND phase
+amp_only = sim(rc(torch.polar(ac, pr), P.DISTANCE),
+               rc(ref, P.DISTANCE))               # CAND amp + ref phase
+flip     = sim(rc(torch.polar(ac, -pc), P.DISTANCE),
+               rc(ref, P.DISTANCE))               # CAND phase sign-negated
 sc, sr = float(torch.abs(torch.sum(c))), float(torch.abs(torch.sum(ref)))
 ratio = sc / (sr + 1e-9)
 faults = []
@@ -266,15 +335,21 @@ if amp_only >= 0.85 and amp_only > ph_only + 0.1:
     faults.append("PHASE wrong (amplitude / r^-1 OK) - per-point pre-phase"
                   " exp(-ik(x_i^2+y_i^2)/2z_i) and bin cross-terms are"
                   " missing or mis-signed")
+if min(dsims) < 0.82 <= full:
+    faults.append("DEPTH: ok at dry-run plane z=0.300 but fails off-plane"
+                  " - replace bin/box center z_b ONLY in the slow quadratic"
+                  " term; keep per-point exp(ikz_i)/z_i + pre-phase,"
+                  " bin width dz <= ~1mm")
 if max(ph_only, amp_only) < 0.85:
     faults.append("ALIASING: sampling - band-limit transfer/LUT to optical"
                   " passband or supersample-then-crop")
 if ratio < 0.05 or ratio > 20.0:
     faults.append("FATAL total field energy ratio=%.3g: check bin weights and"
                   " fft2/ifft2 normalization + fftshift order" % ratio)
-print("__DIAG__sim=%.3f phOnly=%.3f ampOnly=%.3f signFlip=%.3f E_ratio=%.3g | "
-      "accuracy fault: %s" % (full, ph_only, amp_only, flip, ratio,
-                              ("; ".join(faults) or "structural / unattributed")))
+print("__DIAG__sim=%.3f depthSims=%s phOnly=%.3f ampOnly=%.3f signFlip=%.3f"
+      " E_ratio=%.3g | accuracy fault: %s"
+      % (full, [round(d, 3) for d in dsims], ph_only, amp_only, flip, ratio,
+         ("; ".join(faults) or "structural / unattributed")))
 '''
 
 
@@ -337,14 +412,18 @@ class State(TypedDict):
   history: list[str]
   ideas: list[str]
   step: int
-  # Slow-but-accurate archive: history discarded 4 designs at sim>=0.92
+  # Slow/near-miss archive: history discarded 4 designs at sim>=0.92
   # (4311/2599/3187/1479ms) whose math was validated — only the constant
-  # factor was wrong. Keep the code so the next step is a speed-surgery
-  # hill-climb on it instead of a from-scratch re-invention.
+  # factor was wrong — and separately threw away 0.914/0.9023 designs one
+  # band-limit fix from target. Keep the code so the next step is a
+  # speed-surgery (or small-accuracy-fix) hill-climb instead of a
+  # from-scratch re-invention.
   alt_code: str
   alt_ms: float
   alt_idea: str
   alt_fam: str
+  alt_sim: float
+  alt_note: str
   alt_tries: int
   surgery: bool
 
@@ -354,6 +433,9 @@ def _is_fatal(fb: str) -> bool:
       fb in ("Empty code output", "Identical to base code", "Missing `def function`")
       or fb.startswith("FATAL")
       or "FATAL total" in fb
+      # OOM (history: 3.29 GiB allocation in an fmm tile scheme): blind
+      # re-generation OOMs again; allow exactly one chunking-recipe repair.
+      or "ut of memory" in fb
   )
 
 
@@ -395,11 +477,13 @@ def planner(state: State) -> dict:
   alt_code = state.get("alt_code", "")
   if alt_code and state.get("alt_tries", 0) < 2:
     fam = state.get("alt_fam", "other")
+    asim = state.get("alt_sim", 0.0)
     idea = (
-        f"Approach: [{fam}] Speed-only surgery on validated candidate"
-        f" (prev {state.get('alt_ms', 0)}ms, sim>=0.92) — keep the exact math,"
-        " weights and phase model; change ONLY batching, vectorization of"
-        " tile/box/bin Python loops, patch/LUT footprint and dtypes to beat"
+        f"Approach: [{fam}] Speed-surgery on archived candidate"
+        f" (prev {state.get('alt_ms', 0)}ms, sim:{asim:.3f}) —"
+        f" {state.get('alt_note', 'keep the exact math and phase model;')}"
+        " change batching, vectorize tile/box/bin Python loops, shrink"
+        " patch/LUT footprint and dtypes to beat"
         f" {round(state['best_ms'] * 0.95, 1)}ms"
     )
     print(f"\n[{step:02d}/{MAX_STEPS}] [{fam}] {idea}")
@@ -449,19 +533,20 @@ def planner(state: State) -> dict:
       f"\nIsland archive (attempts / best similarity ever seen per family):"
       f" {tally_line}."
       f"\nMANDATORY this step: the Approach MUST belong to family"
-      f" '{target}' (most-promising under-explored island, excluding the"
-      f" champion's family) and be structurally distinct from every History"
-      f" entry and every Recent idea."
+      f" '{target}' (best expected-value island given attempt counts, best-sim"
+      f" ever reached, and attributed fatal-fault counts) and be structurally"
+      f" distinct from every History entry and every Recent idea."
       f"\n{target} method hint: {tmethod}"
       f"\n{target} cross-domain analogy: {tanalogy}"
       + fault_block
       + (f"\nStill-unexplored islands to prefer over the current champion's"
          f" family: {', '.join(untried)}." if untried else "")
       +        f"\nRecent ideas to AVOID duplicating: {recent}\n"
-       + (f"\nValidated-but-slow archive: family '{state['alt_fam']}' at"
-          f" {state['alt_ms']}ms already reaches sim>=0.92 (math correct,"
-          " constant factor wrong) — if you propose that family, design for"
-          " batched tensor ops with zero Python tile/box/bin loops."
+       + (f"\nArchived candidate: family '{state['alt_fam']}' at"
+          f" {state['alt_ms']}ms reaches sim:{state.get('alt_sim', 0):.3f}"
+          f" ({state.get('alt_note', 'math correct, constant factor wrong')})"
+          " — if you propose that family, design for batched tensor ops with"
+          " zero Python tile/box/bin loops."
           if state.get("alt_code") else "")
   )
 
@@ -474,7 +559,13 @@ def planner(state: State) -> dict:
         " (H, W) = (1080, 1920), pitch = 6.4e-6m, wavelength = 532e-9m.\nGoal: >5%"
         " speedup over current best with reconstructed amplitude similarity >="
         " 0.92 across all 3 depth planes (z = 0.297m, 0.300m,"
-        " 0.303m).\nConstraints:\n- Exact spherical distance `sqrt` is NOT"
+        " 0.303m).\nGate mismatch (recurring DEPTH failure): the reviewer"
+        " dry-run checks accuracy only at N=64 on ONE plane (z=0.300);"
+        " evaluation gates min sim across the 3 planes at FULL N — any design"
+        " that bins/boxes/aggregates points must keep per-point z_i dependence"
+        " (only the quadratic term may use a bin center) or it passes dry-run"
+        " and dies at eval.\nConstraints:\n- Exact spherical distance `sqrt`"
+        " is NOT"
         " required; any mathematical approximation (e.g., paraxial/Fresnel) that"
         " achieves similarity >= 0.92 is valid.\n- Pure PyTorch eager mode on a"
         " dedicated 16GB VRAM GPU (no custom CUDA extensions, no"
@@ -496,9 +587,11 @@ def planner(state: State) -> dict:
   idea = parse(invoke_llm(PLANNER_CFG, build_prompt(""), unload_after=False))
 
   # Idea-diversity gate: if the proposal is a near-duplicate of a recent idea,
-  # force ONE re-plan pinned to the under-explored island.
+  # force ONE re-plan pinned to the under-explored island. Threshold lowered
+  # 0.78 -> 0.72: history kept re-proposing the same "LUT scatter + per-point
+  # pre-phase + rank-1 matmul" concept under renamed titles (~0.75-0.78).
   dup = _max_idea_sim(idea, ideas)
-  if dup > 0.78:
+  if dup > 0.72:
     forced = (
         "\nYour previous proposal was a near-duplicate (similarity"
         f" {dup:.0%}). Re-invent: pick a DIFFERENT family from the champion and"
@@ -552,20 +645,23 @@ def coder(state: State) -> dict:
     " Exact signature: `function(object_data: torch.Tensor, width: int,"
     " height: int, pitch: float, wavelength: float) -> torch.Tensor`.\n-"
     " Return complex `(height, width)` tensor on `object_data.device` (handle"
-    " N = 0 up to N = 100,000 within 16GB VRAM).\n- Pure PyTorch only (no"
+    " N = 0 up to N = 100,000 within 16GB VRAM).\n- VRAM discipline:"
+    " complex64 only; chunk N into <=32768-row blocks accumulated into one"
+    " (H,W) buffer; never allocate per-(box,tile)-pair grids.\n- Pure PyTorch"
+    " only (no"
     " numpy, scipy, or torch.compile).\nOutput ONLY Python code inside"
     " ```python ... ```."
   )
 
   if state.get("surgery"):
-    # Speed-only hill-climb on the archived sim>=0.92 candidate: freeze the
-    # math, edit only parallelism/constants. prev_code = alt_code so the
-    # reviewer rejects a byte-identical no-op "repair".
+    # Speed/accuracy hill-climb on the archived near-target candidate: prev_code
+    # = alt_code so the reviewer rejects a byte-identical no-op "repair".
     alt = state.get("alt_code", "")
     prompt = (
-        "Surgical SPEED-ONLY edit of this VALIDATED working code (its"
-        f" accuracy is already >= 0.92):\n```python\n{alt}\n```\nGoal:"
-        f"\n{state['idea']}\n" + FIX_HINTS["slow"] + "\nCoordinate & phase"
+        "Surgical edit of this archived candidate (its accuracy is already"
+        f" {state.get('alt_sim', 0):.3f}):\n```python\n{alt}\n```\nGoal:"
+        f"\n{state['idea']}\n" + state.get("alt_note", "") + "\n"
+        + FIX_HINTS["slow"] + "\nCoordinate & phase"
         f" conventions (unchanged):\n```python\n{COORD_SPEC}\n```\n" + rules
     )
     txt = invoke_llm(CODER_CFG, prompt, unload_after=True)
@@ -586,11 +682,13 @@ def coder(state: State) -> dict:
       else ""
   )
   # Feed the two-stage diagnostic's fault attribution (PHASE-SIGN / SCALING /
-  # ALIASING / FATAL) directly into the repair, not just the raw assertion.
+  # ALIASING / FATAL / OOM / DEPTH) directly into the repair, not just the raw
+  # assertion.
+  fts = _faults_in(fb)
   fix = (
       "\nAttributed fault — apply this recipe before"
-      " rewriting:" + "".join(f"\n  - {FIX_HINTS[t]}" for t in FAULT_TOKENS if t in fb)
-      if any(t in fb for t in FAULT_TOKENS)
+      " rewriting:" + "".join(f"\n  - {FIX_HINTS[t]}" for t in fts)
+      if fts
       else ""
   )
   memo = _error_memo(state["history"])
@@ -733,7 +831,7 @@ def evaluator(state: State) -> dict:
         "best_ms": res["time_ms"],
         "history": state["history"] + [entry],
         "alt_code": "", "alt_ms": 0.0, "alt_idea": "", "alt_fam": "",
-        "alt_tries": 0,
+        "alt_sim": 0.0, "alt_note": "", "alt_tries": 0,
     }
 
   with open("train.py", "w", encoding="utf-8") as f:
@@ -748,12 +846,29 @@ def evaluator(state: State) -> dict:
   print(f"  -> {entry}")
   log_history(entry)
   upd = {"history": state["history"] + [entry]}
-  if res.get("valid") and res.get("sim", 0) >= 0.92:
-    # Accurate-but-slow: archive the CODE (not just the log line) so the next
-    # step is a speed-surgery hill-climb instead of a from-scratch design.
+  asim = res.get("sim", 0.0) if res.get("valid") else 0.0
+  # Never let a weaker archive candidate evict a stronger one (e.g. a 0.90
+  # near-miss replacing a validated sim-1.0 slow design).
+  evict_guard = (
+      bool(state.get("alt_code"))
+      and state.get("alt_sim", 0.0) > asim
+      and not state.get("surgery")
+  )
+  if res.get("valid") and asim >= ARCHIVE_SIM and not evict_guard:
+    # Accurate-but-slow (sim>=0.92) or near-miss (>=ARCHIVE_SIM): archive the
+    # CODE so the next step is a hill-climb, not a from-scratch redesign.
+    note = (
+        "math validated (sim>=0.92): keep the phase model identical, change"
+        " only the constant factor"
+        if asim >= 0.92
+        else f"near-miss sim:{asim:.3f} (target 0.92): apply the single"
+        " smallest phase/band-limit fix that closes the gap AND batch the slow"
+        " dimension in the same pass; do not redesign"
+    )
     upd.update({
         "alt_code": state["code"], "alt_ms": res["time_ms"],
         "alt_idea": state["idea"], "alt_fam": fam,
+        "alt_sim": asim, "alt_note": note,
     })
     if state.get("surgery"):
         tries = state.get("alt_tries", 0) + 1
@@ -762,6 +877,13 @@ def evaluator(state: State) -> dict:
             upd["alt_code"] = ""  # surgery exhausted: back to re-invention
     else:
         upd["alt_tries"] = 0
+  elif state.get("surgery"):
+    # Failed surgery (e.g. eval invalid or sim < ARCHIVE_SIM): the old
+    # accounting left alt_tries untouched here, risking a surgery loop.
+    tries = state.get("alt_tries", 0) + 1
+    upd["alt_tries"] = tries
+    if tries >= 2:
+        upd["alt_code"] = ""
   return upd
 
 
@@ -842,6 +964,6 @@ if __name__ == "__main__":
       "ideas": [],
       "step": 0,
       "alt_code": "", "alt_ms": 0.0, "alt_idea": "", "alt_fam": "",
-      "alt_tries": 0, "surgery": False,
+      "alt_sim": 0.0, "alt_note": "", "alt_tries": 0, "surgery": False,
   })
   print(f"\nDone! Best: {final['best_ms']}ms ({time.perf_counter() - t0:.1f}s)")
