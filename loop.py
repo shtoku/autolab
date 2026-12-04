@@ -10,7 +10,7 @@ import httpx
 from langgraph.graph import END, START, StateGraph
 
 MAX_STEPS = int(os.getenv("MAX_STEPS", "5"))
-HISTORY_FILE = "reports/history.md"
+HISTORY_FILE = os.getenv("HISTORY_FILE", "reports/history_tyranno.md")
 # Window widened 10 -> 14: at 10 the near-miss slow designs (sim 0.90-0.92)
 # that the archive tier reuses aged out of the planner context too fast.
 HISTORY_WINDOW = int(os.getenv("HISTORY_WINDOW", "14"))

@@ -10,7 +10,7 @@ META_PROMPT = """You are the Meta-Research Architect of a self-evolving harness 
 
 Your job is to upgrade the SEARCH STRATEGY ITSELF, not the holography algorithm.
 
-1. Read `reports/history.md` (KEEP/DROP experiment log: timings, sim scores, failure reasons) and `loop.py` (the planner -> coder -> reviewer -> evaluator LangGraph loop).
+1. Read the current experiment history `reports/history_*.md` (per-scale: `history_tyranno.md` ~11.6k pts / `history_merry.md` ~100k pts; the active one matches the `HISTORY_FILE` env of `loop.py`) and `loop.py` (the planner -> coder -> reviewer -> evaluator LangGraph loop).
 2. Diagnose recurring failure/mode-collapse patterns in the history (e.g., repeated paraxial variants, dry-run accuracy drops, identical-code retries).
 3. Directly EDIT `loop.py` in place to upgrade the search strategy. Proven upgrade directions:
    - Multi-paradigm / island archives: track distinct algorithm families (Fresnel/FFT beam-propagation, NFFT/precomputation, low-rank / matrix-multiplication lemmas, FMM-style spatial partitioning, table/LUT interpolation) and force the planner to sample under-explored islands.
@@ -53,7 +53,7 @@ def main() -> None:
     rc = sh(["python3", "loop.py"], env=inner_env)
     print(f"[gen {gen}] inner loop.py exit={rc}")
 
-    # (b) checkpoint current state (reports/history.md, train.py, loop.py)
+    # (b) checkpoint current state (reports/history_*.md, train.py, loop.py)
     git(["add", "-A"])
     git(["commit", "-m", f"checkpoint gen {gen}", "--allow-empty"])
 

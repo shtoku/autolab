@@ -2,11 +2,10 @@ __pycache__/
 _cand.py
 *.pyc
 cache/
-reports/
+reports/*
 
 **/*.pt
 **/*.png
 **/*.3d
 **/*.3df
-**/*.md
 **/*.log

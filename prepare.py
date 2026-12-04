@@ -5,8 +5,8 @@ import torch
 import torch.nn.functional as F
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-FILENAME   = "data/tyranno.3df"  # ~10,000 pts
-# FILENAME = "data/merry.3df"      # ~100,000 pts
+FILENAME = os.getenv("HOLO_DATA", "data/tyranno.3df")  # ~10,000 pts
+# FILENAME = "data/merry.3df"                          # ~100,000 pts
 WIDTH      = 1920
 HEIGHT     = 1080
 PITCH      = 6.4e-6
