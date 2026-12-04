@@ -1,0 +1,30 @@
+{
+  "model": "strata/qwen3.8-flash-next-iq3_s",
+  "compaction": {
+    "auto": true,
+    "buffer": 60548
+  },
+  "share": "disabled",
+  "provider": {
+    "strata": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Strata (local)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "apiKey": "strata-local"
+      },
+      "models": {
+        "qwen3.8-flash-next-iq3_s": {
+          "name": "Qwen3.8-Flash-Next (Strata, local)",
+          "limit": {
+            "context": 131072,
+            "output": 16384
+          },
+          "options": {
+            "reasoningEffort": "medium"
+          }
+        }
+      }
+    }
+  }
+}

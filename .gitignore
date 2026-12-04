@@ -1,4 +1,7 @@
-__pycache__
+__pycache__/
+_cand.py
+*.pyc
+run.log
 
 **/*.pt
 **/*.png
