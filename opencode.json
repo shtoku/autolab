@@ -1,4 +1,5 @@
 {
+  "$schema": "https://opencode.ai/config.json",
   "model": "strata/qwen3.8-flash-next-iq3_s",
   "compaction": {
     "auto": true,

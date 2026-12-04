@@ -99,7 +99,8 @@ def _get_ref_amps() -> list[torch.Tensor]:
   global _REF_AMPS
   if _REF_AMPS is None:
     stem = os.path.splitext(os.path.basename(FILENAME))[0]
-    cache_path = f"_ref_amps_{stem}_N{OBJECT_DATA.shape[0]}.pt"
+    os.makedirs("cache", exist_ok=True)
+    cache_path = os.path.join("cache", f"_ref_amps_{stem}_N{OBJECT_DATA.shape[0]}.pt")
     if os.path.exists(cache_path):
       _REF_AMPS = torch.load(cache_path, map_location=DEVICE)
     else:

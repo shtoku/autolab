@@ -9,7 +9,7 @@ import httpx
 from langgraph.graph import END, START, StateGraph
 
 MAX_STEPS = 5
-HISTORY_FILE = "history.md"
+HISTORY_FILE = "reports/history.md"
 
 STRATA_BASE_URL = os.getenv("STRATA_BASE_URL", "http://localhost:8080")
 STRATA_OPENAI_URL = f"{STRATA_BASE_URL}/v1"
@@ -118,8 +118,19 @@ def run_cmd(cmd: str, timeout: int = 180) -> tuple[int, str, str]:
 
 
 def log_history(line: str) -> None:
+  os.makedirs(os.path.dirname(HISTORY_FILE), exist_ok=True)
   with open(HISTORY_FILE, "a", encoding="utf-8") as f:
     f.write(f"- {line}\n")
+  update_report()
+
+
+def update_report() -> None:
+  try:
+    subprocess.run(
+        ["python3", "report.py"], capture_output=True, timeout=60
+    )
+  except Exception as e:
+    print(f"  [Warning] report update failed: {e}")
 
 
 def planner(state: State) -> dict:

@@ -1,9 +1,12 @@
 __pycache__/
 _cand.py
 *.pyc
-run.log
+cache/
+reports/
 
 **/*.pt
 **/*.png
 **/*.3d
 **/*.3df
+**/*.md
+**/*.log
