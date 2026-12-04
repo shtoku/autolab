@@ -2,73 +2,124 @@ import torch
 
 def function(object_data: torch.Tensor, width: int, height: int, pitch: float, wavelength: float) -> torch.Tensor:
     device = object_data.device
-    
-    if object_data.numel() == 0:
-        return torch.zeros((height, width), dtype=torch.complex64, device=device)
-    
-    # object_data is expected to be (N, 3) with columns [x_i, y_i, z_i] or similar
-    # Based on the problem description, we need point coordinates.
-    # Let's assume object_data contains points with x, y, z coordinates.
-    # The shape might be (N, 3) or (N, 4) etc. Let's extract x, y, z.
-    # Typically for holography, object_data might be (N, 3) where each row is (x_i, y_i, z_i)
-    
     N = object_data.shape[0]
     
-    # Extract coordinates
-    # Assuming object_data[:, 0] = x_i, object_data[:, 1] = y_i, object_data[:, 2] = z_i
-    x_pts = object_data[:, 0].float()
-    y_pts = object_data[:, 1].float()
-    z_pts = object_data[:, 2].float()
+    if N == 0:
+        return torch.zeros((height, width), dtype=torch.complex64, device=device)
     
-    # Hologram plane coordinates
-    hologram_x = pitch * torch.arange(-width // 2, width // 2, device=device, dtype=torch.float32)  # (W,)
-    hologram_y = pitch * torch.arange(-height // 2, height // 2, device=device, dtype=torch.float32)  # (H,)
+    # Extract coordinates: object_data has exactly 3 columns (x, y, z)
+    x = object_data[:, 0]
+    y = object_data[:, 1]
+    z = object_data[:, 2]
     
     k = 2.0 * torch.pi / wavelength
     
-    # Fresnel/paraxial approximation:
-    # U(x,y) = sum_i A_i * (exp(ikz_i)/z_i) * exp(ik(x-x_i)^2/(2z_i)) * exp(ik(y-y_i)^2/(2z_i))
-    # 
-    # We can separate the x and y dependencies:
-    # For each point i, the contribution to pixel (h, w) is:
-    # C_i * F_i[h] * G_i[w]
-    # where C_i = exp(ikz_i)/z_i (assuming amplitude A_i = 1, or include amplitude if present)
-    # F_i[h] = exp(ik(y_h - y_i)^2 / (2*z_i))
-    # G_i[w] = exp(ik(x_w - x_i)^2 / (2*z_i))
-    #
-    # The total field U[h, w] = sum_i C_i * F_i[h] * G_i[w]
-    # This can be computed as: U = F^T @ diag(C) @ G
-    # Or more efficiently: U = (F * C[:, None])^T @ G ... wait let me think about dimensions.
-    #
-    # F is (N, H): F[i, h] = exp(ik(y_h - y_i)^2 / (2*z_i))
-    # G is (N, W): G[i, w] = exp(ik(x_w - x_i)^2 / (2*z_i))
-    # C is (N,): C[i] = exp(ikz_i) / z_i
-    #
-    # U[h, w] = sum_i C[i] * F[i, h] * G[i, w]
-    # 
-    # Let F_scaled[i, h] = C[i] * F[i, h]  -> shape (N, H)
-    # Then U[h, w] = sum_i F_scaled[i, h] * G[i, w] = (F_scaled^T @ G)[h, w]
-    # F_scaled^T is (H, N), G is (N, W), so result is (H, W). Correct.
+    # Bin into K_z=4 z-bins
+    K_z = 4
+    z_min = z.min()
+    z_max = z.max()
+    if z_min == z_max:
+        z_min -= 1e-6
+        z_max += 1e-6
     
-    # Compute F: (N, H)
-    # y_pts: (N,), hologram_y: (H,)
-    # diff_y = hologram_y[None, :] - y_pts[:, None]  -> (N, H)
-    diff_y = hologram_y.unsqueeze(0) - y_pts.unsqueeze(1)  # (N, H)
-    F = torch.exp(1j * k * diff_y ** 2 / (2.0 * z_pts.unsqueeze(1)))  # (N, H)
+    bin_width = (z_max - z_min) / K_z
+    bin_indices = torch.floor((z - z_min) / bin_width).long()
+    bin_indices = torch.clamp(bin_indices, 0, K_z - 1)
     
-    # Compute G: (N, W)
-    # x_pts: (N,), hologram_x: (W,)
-    # diff_x = hologram_x[None, :] - x_pts[:, None]  -> (N, W)
-    diff_x = hologram_x.unsqueeze(0) - x_pts.unsqueeze(1)  # (N, W)
-    G = torch.exp(1j * k * diff_x ** 2 / (2.0 * z_pts.unsqueeze(1)))  # (N, W)
+    # Hologram grid coordinates
+    hologram_x = pitch * torch.arange(-width // 2, width // 2, device=device, dtype=torch.float32)
+    hologram_y = pitch * torch.arange(-height // 2, height // 2, device=device, dtype=torch.float32)
     
-    # Compute C: (N,)
-    C = torch.exp(1j * k * z_pts) / z_pts  # (N,)
+    # Create meshgrid for the hologram plane
+    X, Y = torch.meshgrid(hologram_x, hologram_y, indexing='xy')
+    # X shape: (height, width), Y shape: (height, width)
     
-    # Scale F by C
-    F_scaled = F * C.unsqueeze(1)  # (N, H)
+    result = torch.zeros((height, width), dtype=torch.complex64, device=device)
     
-    # Compute U = F_scaled^T @ G -> (H, W)
-    U = torch.matmul(F_scaled.t(), G)  # (H, W)
+    # Frequency grid for band-limiting
+    fx = torch.fft.fftfreq(width, d=pitch, device=device)
+    fy = torch.fft.fftfreq(height, d=pitch, device=device)
+    FX, FY = torch.meshgrid(fx, fy, indexing='xy')
+    # Optical passband: |f| <= 1/(2*wavelength) approximately, but for Fresnel propagation
+    # The transfer function H(fx, fy) = exp(i*k*z*sqrt(1 - (lambda*fx)^2 - (lambda*fy)^2))
+    # For band-limiting, we need to ensure the argument of sqrt is non-negative
+    # lambda*fx and lambda*fy must satisfy (lambda*fx)^2 + (lambda*fy)^2 <= 1
     
-    return U
+    for bin_idx in range(K_z):
+        mask = (bin_indices == bin_idx)
+        if not mask.any():
+            continue
+        
+        xb = x[mask]
+        yb = y[mask]
+        zb = z[mask]
+        
+        # Pre-phase correction: A_i = exp(ikz_i)/z_i * exp(-ik(x_i^2+y_i^2)/(2z_i))
+        r2 = xb * xb + yb * yb
+        pre_phase = torch.exp(1j * k * zb) / zb * torch.exp(-1j * k * r2 / (2.0 * zb))
+        
+        # Bilinear scatter onto (H, W) complex map
+        px = xb / pitch + width // 2
+        py = yb / pitch + height // 2
+        
+        px = torch.clamp(px, 0, width - 1)
+        py = torch.clamp(py, 0, height - 1)
+        
+        x0 = torch.floor(px).long()
+        y0 = torch.floor(py).long()
+        x1 = torch.clamp(x0 + 1, 0, width - 1)
+        y1 = torch.clamp(y0 + 1, 0, height - 1)
+        
+        fx_w = px - x0.float()
+        fy_w = py - y0.float()
+        
+        bin_map = torch.zeros((height, width), dtype=torch.complex64, device=device)
+        
+        def scatter_complex(target, indices, values, weights):
+            real_vals = values.real * weights
+            imag_vals = values.imag * weights
+            target.view(-1).real.scatter_add_(0, indices, real_vals)
+            target.view(-1).imag.scatter_add_(0, indices, imag_vals)
+        
+        idx1 = y0 * width + x0
+        w1 = (1 - fx_w) * (1 - fy_w)
+        scatter_complex(bin_map, idx1, pre_phase, w1)
+        
+        idx2 = y0 * width + x1
+        w2 = fx_w * (1 - fy_w)
+        scatter_complex(bin_map, idx2, pre_phase, w2)
+        
+        idx3 = y1 * width + x0
+        w3 = (1 - fx_w) * fy_w
+        scatter_complex(bin_map, idx3, pre_phase, w3)
+        
+        idx4 = y1 * width + x1
+        w4 = fx_w * fy_w
+        scatter_complex(bin_map, idx4, pre_phase, w4)
+        
+        # Compute PSF using angular spectrum method with band-limiting
+        z_bin_center = z_min + (bin_idx + 0.5) * bin_width
+        
+        # Angular spectrum transfer function: H(fx, fy) = exp(i*k*z*sqrt(1 - (lambda*fx)^2 - (lambda*fy)^2))
+        # Band-limit: only where (lambda*fx)^2 + (lambda*fy)^2 <= 1
+        lambda_sq_fx_sq = (wavelength * FX) ** 2
+        lambda_sq_fy_sq = (wavelength * FY) ** 2
+        arg = 1.0 - lambda_sq_fx_sq - lambda_sq_fy_sq
+        
+        # Create mask for valid frequencies
+        valid_mask = arg >= 0
+        
+        # Compute sqrt only for valid frequencies
+        sqrt_arg = torch.where(valid_mask, torch.sqrt(torch.clamp(arg, min=0)), torch.zeros_like(arg))
+        
+        # Transfer function
+        H = torch.exp(1j * k * z_bin_center * sqrt_arg)
+        H = torch.where(valid_mask, H, torch.zeros_like(H))
+        
+        # FFT convolution
+        bin_map_fft = torch.fft.fft2(bin_map)
+        convolved = torch.fft.ifft2(bin_map_fft * H)
+        
+        result += convolved
+    
+    return result
