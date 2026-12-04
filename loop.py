@@ -4,12 +4,14 @@ import os
 import re
 import subprocess
 import time
+from difflib import SequenceMatcher
 from typing import Literal, TypedDict
 import httpx
 from langgraph.graph import END, START, StateGraph
 
-MAX_STEPS = 5
+MAX_STEPS = int(os.getenv("MAX_STEPS", "5"))
 HISTORY_FILE = "reports/history.md"
+HISTORY_WINDOW = int(os.getenv("HISTORY_WINDOW", "15"))
 
 STRATA_BASE_URL = os.getenv("STRATA_BASE_URL", "http://localhost:8080")
 STRATA_OPENAI_URL = f"{STRATA_BASE_URL}/v1"
@@ -18,8 +20,8 @@ KEEP_MODELS_LOADED = os.getenv("KEEP_MODELS_LOADED", "0") == "1"
 PLANNER_CFG = {
     "model": "default",
     "temperature": 1.0,
-    "top_p": 0.95,
-    "presence_penalty": 0.0,
+    "top_p": 0.98,
+    "presence_penalty": 0.6,
     "max_tokens": 4096,
     "reasoning_budget_tokens": 1500,
     "reasoning_budget_message": (
@@ -47,6 +49,134 @@ COORD_SPEC = """device = object_data.device
 hologram_x = pitch * torch.arange(-width // 2, width // 2, device=device, dtype=torch.float32)  # (W,)
 hologram_y = pitch * torch.arange(-height // 2, height // 2, device=device, dtype=torch.float32)  # (H,)
 k = 2.0 * torch.pi / wavelength  # spherical wave phase convention: (1/r) * exp(+1j * k * r)"""
+
+# --- Multi-paradigm / island archives --------------------------------------
+# Each distinct algorithm family is an "island". Values: (method summary,
+# cross-domain mathematical analogy to inject into the planner). Keys are the
+# family ids that classify() emits and that report.py tallies per island.
+ISLANDS = {
+    "fmm": (
+        "Spatial partitioning: near/far split, octree or tile boxes, aggregate"
+        " far points by cluster instead of point-by-point.",
+        "Fast Multipole Method (FMM): L1 aggregate far-field multipoles per"
+        " box, L2 translate to target box, L3 evaluate near points directly"
+        " (O(N log N) instead of O(N*H*W)).",
+    ),
+    "nufft": (
+        "Non-uniform spectral synthesis: scatter point phase ramps into a"
+        " frequency grid then one inverse FFT (precompute per-depth grids).",
+        "Type-3 nonuniform FFT (NUFFT) / Gaussian kernel density + gridding;"
+        " separable quadratic-phase chirp deramp before the FFT (SAR"
+        " chirp-scaling / omega-k focusing).",
+    ),
+    "low-rank": (
+        "Kernel factorization: separable / rank-M kernel via SVD so the field"
+        " is one batched matmul of (H,N)@(N,W) factors.",
+        "Low-rank matrix-multiplication lemma: separable paraxial outer"
+        " product exp(ik(x-xi)^2/2z)exp(ik(y-yi)^2/2z); truncate rank-M to fit"
+        " 16GB VRAM at N=100,000.",
+    ),
+    "lut": (
+        "Precomputed interpolation: tabulate the point spread function over a"
+        "(dx,dy,r) LUT and scatter-add with bilinear weights.",
+        "Stationary phase / Polar-Moment Estimator (PME); analytic PSF LUT"
+        " replaces the per-point sqrt/exp; moment-corrected binning.",
+    ),
+    "fresnel-fft": (
+        "Band-limited angular-spectrum / Fresnel FFT beam propagation from binned"
+        " depth planes.",
+        "Synthetic Aperture Radar (SAR) matched filter + chirp-scaling:"
+        " multiply by transfer function H(fx,fy)=exp(i 2 pi z sqrt(1/lam^2-"
+        "fx^2-fy^2)) in the FFT domain (angular spectrum).",
+    ),
+}
+
+
+def classify(text: str) -> str:
+  t = (text or "").lower()
+  m = re.match(r"\s*\[([a-z0-9][a-z0-9-]*)\]", t)
+  if m and m.group(1) in ISLANDS:
+    return m.group(1)
+  kw = {
+      "fmm": ("fmm", "fast multipole", "near/far", "near-far", "far-field",
+              "octree", "tile-partition", "tile partition", "spatial partition",
+              "cluster"),
+      "nufft": ("nufft", "nonuniform", "non-uniform", "nfft", "type-3",
+                "type 3", "gridding", "deramp", "chirp-scaling", "chirp scaling"),
+      "low-rank": ("low-rank", "low rank", "rank-1", "rank-m", "separable",
+                   "outer product", "svd", "matmul", "matrix multiplication",
+                   "factoriz"),
+      "lut": ("lut", "lookup table", "interpolat", "stationary phase", "moment",
+              "pme", "precomput", "point spread"),
+      "fresnel-fft": ("fresnel", "angular spectrum", "beam propagation", "fft",
+                      "transfer function", "matched filter", "sar", "paraxial"),
+  }
+  for fam, words in kw.items():
+    if any(w in t for w in words):
+      return fam
+  return "other"
+
+
+def _island_tally(history: list[str]) -> dict:
+  counts = {k: 0 for k in ISLANDS}
+  counts["other"] = 0
+  for line in history:
+    f = classify(line)
+    counts[f] = counts.get(f, 0) + 1
+  return counts
+
+
+def _target_island(history: list[str], step: int) -> str:
+  c = _island_tally(history)
+  mn = min(c.get(k, 0) for k in ISLANDS)
+  cand = [k for k in ISLANDS if c.get(k, 0) == mn]
+  return cand[step % len(cand)]
+
+
+def _max_idea_sim(idea: str, ideas: list[str]) -> float:
+  a = (idea or "").lower()
+  best = 0.0
+  for p in ideas[-8:]:
+    best = max(best, SequenceMatcher(None, a, (p or "").lower()).ratio())
+  return best
+
+
+# Two-stage phase / amplitude / sampling diagnostic, run only when the dry-run
+# accuracy assertion fails. Attributing the fault (phase vs r^-1 amplitude
+# scaling vs aliasing vs sign convention) sharpens the coder/planner feedback.
+# Emits tokens PHASE-SIGN and FATAL total for report tracking.
+DIAG_SRC = '''
+import torch, prepare as P, _cand
+pts = P.OBJECT_DATA[:128]
+W, H, pw, wl = P.WIDTH, P.HEIGHT, P.PITCH, P.WAVELENGTH
+ref = P._exact_field(pts, W, H, pw, wl)
+c = _cand.function(pts, W, H, pw, wl)
+rc = lambda u: P._reconstruct_amp(u, P.DISTANCE)
+sim = P._sim
+full = sim(rc(c), rc(ref))
+ac, ar = torch.abs(c), torch.abs(ref)
+pc, pr = torch.angle(c), torch.angle(ref)
+ph_only  = sim(rc(torch.polar(ar, pc)), rc(ref))   # ref amp + CAND phase
+amp_only = sim(rc(torch.polar(ac, pr)), rc(ref))   # CAND amp + ref phase
+flip     = sim(rc(torch.polar(ac, -pc)), rc(ref))  # CAND phase sign-negated
+sc, sr = float(torch.abs(torch.sum(c))), float(torch.abs(torch.sum(ref)))
+ratio = sc / (sr + 1e-9)
+faults = []
+if flip > full + 0.15 and flip >= 0.85:
+    faults.append("PHASE-SIGN flip: use exp(+ikr) convention, not exp(-ikr)")
+if ph_only >= 0.85 and ph_only > amp_only + 0.1:
+    faults.append("amplitude / r^-1 SCALING wrong (phase OK)")
+if amp_only >= 0.85 and amp_only > ph_only + 0.1:
+    faults.append("PHASE wrong (amplitude / r^-1 OK)")
+if max(ph_only, amp_only) < 0.85:
+    faults.append("sampling / ALIASING: neither amp nor phase alone recovers")
+if ratio < 0.05 or ratio > 20.0:
+    faults.append("FATAL total field energy ratio=%.3g (sum near-zero or blown up)" % ratio)
+print("__DIAG__sim=%.3f phOnly=%.3f ampOnly=%.3f signFlip=%.3f E_ratio=%.3g | "
+      "accuracy fault: %s" % (full, ph_only, amp_only, flip, ratio,
+                              ("; ".join(faults) or "structural / unattributed")))
+'''
+
 
 
 def unload_model() -> None:
@@ -104,7 +234,16 @@ class State(TypedDict):
   prev_feedback: str
   retries: int
   history: list[str]
+  ideas: list[str]
   step: int
+
+
+def _is_fatal(fb: str) -> bool:
+  return (
+      fb in ("Empty code output", "Identical to base code", "Missing `def function`")
+      or fb.startswith("FATAL")
+      or "FATAL total" in fb
+  )
 
 
 def run_cmd(cmd: str, timeout: int = 180) -> tuple[int, str, str]:
@@ -135,40 +274,80 @@ def update_report() -> None:
 
 def planner(state: State) -> dict:
   step = state["step"] + 1
-  hist = "\n".join(state["history"][-15:]) or "None"
+  hist = "\n".join(state["history"][-HISTORY_WINDOW:]) or "None"
+  ideas = state.get("ideas", [])
+  tally = _island_tally(state["history"])
+  target = _target_island(state["history"], step)
+  tmethod, tanalogy = ISLANDS[target]
 
-  prompt = (
-      f"Current best (N={state['num_points']:,}):"
-      f" {state['best_ms']}ms\n```python\n{state['best_code']}\n```\n\nHistory:\n{hist}\n\nProblem:"
-      " 3D point cloud holography up to N = 100,000 points (z ~ 0.3m), grid (H,"
-      " W) = (1080, 1920), pitch = 6.4e-6m, wavelength = 532e-9m.\nGoal: >5%"
-      " speedup over current best with reconstructed amplitude similarity >="
-      " 0.92 across all 3 depth planes (z = 0.297m, 0.300m,"
-      " 0.303m).\nConstraints:\n- Exact spherical distance `sqrt` is NOT"
-      " required; any mathematical approximation (e.g., paraxial/Fresnel) that"
-      " achieves similarity >= 0.92 is valid.\n- Pure PyTorch eager mode on a"
-      " dedicated 16GB VRAM GPU (no custom CUDA extensions, no"
-      " torch.compile).\n- Scale cleanly up to N = 100,000 points within 16GB"
-      " VRAM and reduce complexity below O(N*H*W).\n- Propose an approach"
-      " structurally distinct from History.\n\nOutput STRICTLY 2"
-      " lines:\nApproach: <short name>\nMethod: <1 sentence describing the math,"
-      " tensor shapes, and complexity>"
+  tally_line = ", ".join(f"{k}={tally.get(k, 0)}" for k in ISLANDS)
+  untried = [k for k in ISLANDS if tally.get(k, 0) == 0]
+  recent = "; ".join(i[:90] for i in ideas[-6:]) or "None"
+
+  archive_block = (
+      f"\nIsland archive (attempts per family): {tally_line}."
+      f"\nMANDATORY this step: the Approach MUST belong to family"
+      f" '{target}' (least-explored island, {tally.get(target, 0)} attempts) and"
+      f" be structurally distinct from every History entry and every Recent"
+      f" idea."
+      f"\n{target} method hint: {tmethod}"
+      f"\n{target} cross-domain analogy: {tanalogy}"
+      + (f"\nStill-unexplored islands to prefer over the current champion's"
+         f" family: {', '.join(untried)}." if untried else "")
+      + f"\nRecent ideas to AVOID duplicating: {recent}\n"
   )
 
-  # Coderも同じStrataインスタンス上のモデルを使うため、ここではアンロードしない
-  res = invoke_llm(PLANNER_CFG, prompt, unload_after=False)
-  res = re.sub(
-      r"<think>.*?</think>|```.*?```", "", res, flags=re.DOTALL
-  ).replace("**", "")
-  lines = [l.strip() for l in res.splitlines() if l.strip()]
-  idea = " ".join(lines[-2:])[:350] if lines else "Fallback: empty planner output"
+  def build_prompt(extra: str) -> str:
+    return (
+        f"Current best (N={state['num_points']:,}):"
+        f" {state['best_ms']}ms\n```python\n{state['best_code']}\n```\n\nHistory:"
+        f"\n{hist}\n{archive_block}{extra}\nProblem:"
+        " 3D point-cloud holography up to N = 100,000 points (z ~ 0.3m), grid"
+        " (H, W) = (1080, 1920), pitch = 6.4e-6m, wavelength = 532e-9m.\nGoal: >5%"
+        " speedup over current best with reconstructed amplitude similarity >="
+        " 0.92 across all 3 depth planes (z = 0.297m, 0.300m,"
+        " 0.303m).\nConstraints:\n- Exact spherical distance `sqrt` is NOT"
+        " required; any mathematical approximation (e.g., paraxial/Fresnel) that"
+        " achieves similarity >= 0.92 is valid.\n- Pure PyTorch eager mode on a"
+        " dedicated 16GB VRAM GPU (no custom CUDA extensions, no"
+        " torch.compile).\n- Scale cleanly up to N = 100,000 points within 16GB"
+        " VRAM and reduce complexity below O(N*H*W).\n- Propose an approach"
+        " structurally distinct from History.\n\nOutput STRICTLY 2"
+        " lines:\nApproach: <short name>\nMethod: <1 sentence describing the math,"
+        " tensor shapes, and complexity>"
+    )
 
-  print(f"\n[{step:02d}/{MAX_STEPS}] {idea}")
+  def parse(res: str) -> str:
+    res = re.sub(r"<think>.*?</think>|```.*?```", "", res, flags=re.DOTALL)
+    res = res.replace("**", "")
+    lines = [l.strip() for l in res.splitlines() if l.strip()]
+    return " ".join(lines[-2:])[:350] if lines else "Fallback: empty planner output"
+
+  # Coderも同じStrataインスタンス上のモデルを使うため、ここではアンロードしない
+  idea = parse(invoke_llm(PLANNER_CFG, build_prompt(""), unload_after=False))
+
+  # Idea-diversity gate: if the proposal is a near-duplicate of a recent idea,
+  # force ONE re-plan pinned to the under-explored island.
+  dup = _max_idea_sim(idea, ideas)
+  if dup > 0.82:
+    forced = (
+        "\nYour previous proposal was a near-duplicate (similarity"
+        f" {dup:.0%}). Re-invent: pick a DIFFERENT family from the champion and"
+        f" you MUST use '{target}' ({tanalogy}) — do not reuse the paraxial"
+        " outer-product champion."
+    )
+    alt = parse(invoke_llm(PLANNER_CFG, build_prompt(forced), unload_after=False))
+    if _max_idea_sim(alt, ideas) < dup:
+      idea = alt
+
+  fam = classify(idea)
+  print(f"\n[{step:02d}/{MAX_STEPS}] [{fam}] {idea}")
   return {
       "idea": idea,
       "feedback": "",
       "prev_feedback": "",
       "retries": 0,
+      "ideas": ideas + [idea],
       "step": step,
   }
 
@@ -231,23 +410,35 @@ def reviewer(state: State) -> dict:
   rc, _, stderr = run_cmd(
       "import prepare, _cand; prepare.dry_run(_cand.function)", timeout=120
   )
-  if os.path.exists("_cand.py"):
-    os.remove("_cand.py")
 
   if rc != 0:
-    lines = [l.strip() for l in stderr.splitlines() if l.strip()]
-    msg = lines[-1] if lines else "Dry-run failed"
+    errlines = [l.strip() for l in stderr.splitlines() if l.strip()]
+    msg = errlines[-1] if errlines else "Dry-run failed"
+    if "Low reconstructed image accuracy" in stderr or "rec_sim" in stderr:
+      try:
+        drc, dout, _ = run_cmd(DIAG_SRC, timeout=120)
+        dline = next(
+            (l for l in dout.splitlines() if l.startswith("__DIAG__")), None
+        )
+        if drc == 0 and dline:
+          msg = "Low accuracy — " + dline[len("__DIAG__"):].strip()
+      except Exception as e:
+        print(f"  [Warning] diagnostic failed: {e}")
+    if os.path.exists("_cand.py"):
+      os.remove("_cand.py")
     print(f"  [NG] {msg}")
     return {"feedback": msg, "prev_feedback": prev_fb}
 
+  if os.path.exists("_cand.py"):
+    os.remove("_cand.py")
   print("  [OK]")
   return {"feedback": "OK", "prev_feedback": prev_fb}
 
 
 def evaluator(state: State) -> dict:
-  summary = (
-      state["idea"].replace("Approach:", "").replace("Method:", "—").strip()[:260]
-  )
+  fam = classify(state["idea"])
+  base = state["idea"].replace("Approach:", "").replace("Method:", "—").strip()
+  summary = f"[{fam}] {base}"[:300]
 
   if state["feedback"] != "OK":
     entry = f"DROP ({state['feedback'][:90]}) | {summary}"
@@ -301,12 +492,12 @@ def evaluator(state: State) -> dict:
 
 
 def next_after_review(state: State) -> Literal["coder", "evaluator"]:
-  if state["feedback"] == "OK" or state["retries"] >= 3:
+  fb = state["feedback"]
+  if fb == "OK" or state["retries"] >= 3:
     return "evaluator"
-  if (
-      "accuracy" in state["feedback"]
-      and state["feedback"] == state["prev_feedback"]
-  ):
+  if _is_fatal(fb):
+    return "evaluator"
+  if fb == state["prev_feedback"]:
     return "evaluator"
   return "coder"
 
@@ -365,6 +556,7 @@ if __name__ == "__main__":
       "prev_feedback": "",
       "retries": 0,
       "history": hist,
+      "ideas": [],
       "step": 0,
   })
   print(f"\nDone! Best: {final['best_ms']}ms ({time.perf_counter() - t0:.1f}s)")
